@@ -20,13 +20,22 @@ printf '%s' "$XTLS_API_SOCKET_PATH" > "$ENV_DIR/XTLS_API_SOCKET_PATH"
 
 if [ -n "${CUSTOM_CORE_URL:-}" ]; then
     echo "[init-env] CUSTOM_CORE_URL is set, downloading custom core from: $CUSTOM_CORE_URL"
-    rm -f /usr/local/bin/xray
-    if wget -q -O /usr/local/bin/xray "$CUSTOM_CORE_URL"; then
-        chmod +x /usr/local/bin/xray
+    if custom_core=$(mktemp /usr/local/bin/xray.XXXXXX) &&
+        wget -q -O "$custom_core" "$CUSTOM_CORE_URL" &&
+        [ -s "$custom_core" ] &&
+        chmod +x "$custom_core" &&
+        "$custom_core" version >/dev/null 2>&1 &&
+        mv -f "$custom_core" /usr/local/bin/xray; then
         echo "[init-env] custom core downloaded and installed successfully"
     else
-        echo "[init-env] ERROR: failed to download custom core from: $CUSTOM_CORE_URL"
-        exit 1
+        if [ -n "$custom_core" ]; then
+            rm -f "$custom_core"
+        fi
+        if [ ! -x /usr/local/bin/xray ]; then
+            echo "[init-env] ERROR: failed to install custom core and no executable fallback is available" >&2
+            exit 1
+        fi
+        echo "[init-env] WARNING: failed to install custom core, keeping the existing core" >&2
     fi
 fi
 

@@ -199,6 +199,12 @@ export class InternalService {
         }
     }
 
+    public getInboundUserHashes(): Map<string, string> {
+        return new Map(
+            [...this.inboundsHashMap].map(([tag, usersSet]) => [tag, usersSet.hash64String]),
+        );
+    }
+
     public getXtlsConfigInbounds(): Set<string> {
         return this.xtlsConfigInbounds;
     }

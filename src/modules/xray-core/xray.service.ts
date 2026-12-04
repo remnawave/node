@@ -26,6 +26,7 @@ import { InternalService } from '../internal/internal.service';
 import { GetInterfaceStatsQuery } from '../network-stats/queries/get-interface-stats/get-interface-stats.query';
 import { CoreLoaderService } from './core-loader.service';
 import { GeodataService } from './geodata.service';
+import { planHotReload } from './hot-reload-plan';
 import {
     GetNodeHealthCheckResponseModel,
     StartXrayResponseModel,
@@ -149,7 +150,9 @@ export class XrayService implements OnApplicationBootstrap {
                 );
             }
 
-            if (this.isXrayOnline && !this.disableHashedSetCheck && !body.internals.forceRestart) {
+            const canSkipRestart = this.isXrayOnline && !this.disableHashedSetCheck && !body.internals.forceRestart;
+
+            if (canSkipRestart) {
                 const { isOk } = await this.xtlsSdk.stats.getSysStats();
 
                 let shouldRestart = false;
@@ -189,6 +192,22 @@ export class XrayService implements OnApplicationBootstrap {
                 torrentBlockerState: tblockerState,
                 internal: this.internal,
             });
+
+            if (
+                canSkipRestart &&
+                this.isXrayOnline &&
+                (await this.applyHotReload(body.internals.hashes, fullConfig))
+            ) {
+                return ok(
+                    new StartXrayResponseModel(
+                        true,
+                        this.xrayVersion,
+                        null,
+                        { version: this.nodeVersion },
+                        system,
+                    ),
+                );
+            }
 
             await this.internalService.extractUsersFromConfig(body.internals.hashes, fullConfig);
 
@@ -418,6 +437,78 @@ export class XrayService implements OnApplicationBootstrap {
                         : 'Xray Core did not become ready in time',
             };
         }
+    }
+
+    private async applyHotReload(
+        hashes: StartXrayCommand.Request['internals']['hashes'],
+        config: Record<string, unknown>,
+    ): Promise<boolean> {
+        const plan = planHotReload(await this.internalService.getXrayConfig(), config, {
+            current: this.internalService.getInboundUserHashes(),
+            incoming: new Map(hashes.inbounds.map((inbound) => [inbound.tag, inbound.hash])),
+        });
+
+        if (typeof plan === 'string') {
+            this.logger.log(`Hot reload is not possible (${plan}), restarting Xray Core.`);
+            return false;
+        }
+
+        try {
+            if (plan.replacedOutbounds.length > 0) {
+                await this.xrayApi('rmo', plan.replacedOutbounds);
+            }
+            if (plan.addOutbounds.length > 0) {
+                await this.xrayApi('ado', ['stdin:'], { outbounds: plan.addOutbounds });
+            }
+            if (plan.routing) {
+                await this.xrayApi('adrules', ['stdin:'], { routing: plan.routing });
+            }
+            if (plan.removedOutbounds.length > 0) {
+                await this.xrayApi('rmo', plan.removedOutbounds);
+            }
+            if (plan.removeInbounds.length > 0) {
+                await this.xrayApi('rmi', plan.removeInbounds);
+            }
+            if (plan.addInbounds.length > 0) {
+                await this.xrayApi('adi', ['stdin:'], { inbounds: plan.addInbounds });
+            }
+        } catch (error) {
+            this.logger.error(`Hot reload failed, restarting Xray Core: ${error}`);
+            return false;
+        }
+
+        await this.internalService.extractUsersFromConfig(hashes, config);
+
+        const tags = (list: Record<string, unknown>[]) => list.map((item) => item.tag).join(', ');
+
+        this.logger.log(
+            [
+                '✔ Xray Core config hot reloaded.',
+                `▸ Outbounds: +[${tags(plan.addOutbounds)}] -[${plan.removedOutbounds.join(', ')}]`,
+                `▸ Inbounds: +[${tags(plan.addInbounds)}] -[${plan.removeInbounds.join(', ')}]`,
+                `▸ Routing: ${plan.routing ? 'replaced' : 'unchanged'}`,
+            ].join('\n'),
+        );
+
+        return true;
+    }
+
+    private async xrayApi(command: string, args: string[], stdin?: object): Promise<void> {
+        const run = execFileAsync(
+            this.xrayPath,
+            [
+                'api',
+                command,
+                `--server=unix-abstract:${this.internal.xtlsApiSocketPath}`,
+                '--timeout=30',
+                ...args,
+            ],
+            { maxBuffer: 64 * 1024 * 1024 },
+        );
+
+        run.child.stdin?.end(stdin ? JSON.stringify(stdin) : undefined);
+
+        await run;
     }
 
     private async restartXrayProcess(): Promise<{

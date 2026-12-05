@@ -27,15 +27,17 @@ export const XRAY_DEFAULT_API_MODEL = {
     },
 } as const;
 
+export const XRAY_API_INBOUND_TAG = 'REMNAWAVE_API_INBOUND';
+
 export const XRAY_API_INBOUND_MODEL = ({ xtlsApiSocketPath }: { xtlsApiSocketPath: string }) =>
     ({
-        tag: 'REMNAWAVE_API_INBOUND',
+        tag: XRAY_API_INBOUND_TAG,
         listen: `@${xtlsApiSocketPath}`,
         protocol: 'tunnel',
     }) as const;
 
 export const XRAY_ROUTING_RULES_MODEL = {
-    inboundTag: ['REMNAWAVE_API_INBOUND'],
+    inboundTag: [XRAY_API_INBOUND_TAG],
     outboundTag: 'REMNAWAVE_API',
 } as const;
 

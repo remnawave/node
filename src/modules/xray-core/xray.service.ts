@@ -150,7 +150,8 @@ export class XrayService implements OnApplicationBootstrap {
                 );
             }
 
-            const canSkipRestart = this.isXrayOnline && !this.disableHashedSetCheck && !body.internals.forceRestart;
+            const canSkipRestart =
+                this.isXrayOnline && !this.disableHashedSetCheck && !body.internals.forceRestart;
 
             if (canSkipRestart) {
                 const { isOk } = await this.xtlsSdk.stats.getSysStats();
@@ -453,6 +454,8 @@ export class XrayService implements OnApplicationBootstrap {
             return false;
         }
 
+        await this.internalService.extractUsersFromConfig(hashes, config);
+
         try {
             if (plan.replacedOutbounds.length > 0) {
                 await this.xrayApi('rmo', plan.replacedOutbounds);
@@ -476,8 +479,6 @@ export class XrayService implements OnApplicationBootstrap {
             this.logger.error(`Hot reload failed, restarting Xray Core: ${error}`);
             return false;
         }
-
-        await this.internalService.extractUsersFromConfig(hashes, config);
 
         const tags = (list: Record<string, unknown>[]) => list.map((item) => item.tag).join(', ');
 
@@ -506,6 +507,7 @@ export class XrayService implements OnApplicationBootstrap {
             { maxBuffer: 64 * 1024 * 1024 },
         );
 
+        run.child.stdin?.on('error', () => void 0);
         run.child.stdin?.end(stdin ? JSON.stringify(stdin) : undefined);
 
         await run;

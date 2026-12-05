@@ -111,7 +111,8 @@ const isSameInbound = (a: TJson, b: TJson, users: IInboundUserHashes): boolean =
 
     return (
         users.current.get(b.tag as string) === incoming &&
-        isDeepStrictEqual(withoutClients(a), withoutClients(b))
+        isDeepStrictEqual(withoutClients(a), withoutClients(b)) &&
+        isSameSharedClients(a, b)
     );
 };
 
@@ -119,6 +120,20 @@ const withoutClients = (inbound: TJson): TJson => ({
     ...inbound,
     settings: { ...asObject(inbound.settings), clients: null },
 });
+
+const isSameSharedClients = (a: TJson, b: TJson): boolean => {
+    const prevById = new Map(clientsOf(a).map((client) => [client.id, client]));
+
+    return clientsOf(b).every(
+        (client) => !prevById.has(client.id) || isDeepStrictEqual(prevById.get(client.id), client),
+    );
+};
+
+const clientsOf = (inbound: TJson): TJson[] => {
+    const clients = asObject(inbound.settings).clients;
+
+    return Array.isArray(clients) ? clients : [];
+};
 
 const indexByTag = (list: unknown): Map<string, TJson> | null => {
     const byTag = new Map<string, TJson>();

@@ -197,7 +197,9 @@ export class XrayService implements OnApplicationBootstrap {
             if (
                 canSkipRestart &&
                 this.isXrayOnline &&
-                (await this.applyHotReload(body.internals.hashes, fullConfig))
+                (await this.internalService.withUsersLock(() =>
+                    this.applyHotReload(body.internals.hashes, fullConfig),
+                ))
             ) {
                 return ok(
                     new StartXrayResponseModel(

@@ -12,6 +12,7 @@ import { StartXrayCommand } from '@libs/contracts/commands';
 export class InternalService {
     private readonly logger = new Logger(InternalService.name);
     private readonly mutex = getSemaphore();
+    private readonly usersLock = getSemaphore();
 
     private xrayConfig: null | Record<string, unknown> = null;
     private emptyConfigHash: null | string = null;
@@ -19,6 +20,16 @@ export class InternalService {
     private xtlsConfigInbounds: Set<string> = new Set();
 
     constructor() {}
+
+    public async withUsersLock<T>(fn: () => Promise<T>): Promise<T> {
+        await this.usersLock.acquire();
+
+        try {
+            return await fn();
+        } finally {
+            this.usersLock.release();
+        }
+    }
 
     public async getXrayConfig(): Promise<Record<string, unknown>> {
         if (!this.xrayConfig) {

@@ -11,7 +11,7 @@ import {
     XRAY_TORRENT_BLOCKER_ROUTING_RULES_MODEL,
 } from '@libs/contracts/constants/xray';
 
-import { IPolicyConfig } from './interfaces';
+import { IPolicyConfig, IPolicyLevel } from './interfaces';
 
 interface IRoutingXrayConfig {
     script?: string;
@@ -45,15 +45,26 @@ export const generateApiConfig = (args: IGenerateApiConfigParams): Record<string
     const policyConfig = config.policy as undefined | IPolicyConfig;
     const hasCapNetAdminResult = hasCapNetAdmin();
 
+    const builtLevels: Record<string, IPolicyLevel> = {};
+
+    for (const [level, levelConfig] of Object.entries(policyConfig?.levels ?? {})) {
+        builtLevels[level] = {
+            ...levelConfig,
+            statsUserUplink: false,
+            statsUserDownlink: false,
+            statsUserOnline: false,
+        };
+    }
+
+    builtLevels['0'] = {
+        ...policyConfig?.levels?.['0'],
+        statsUserUplink: XRAY_DEFAULT_POLICY_MODEL.policy.levels['0'].statsUserUplink,
+        statsUserDownlink: XRAY_DEFAULT_POLICY_MODEL.policy.levels['0'].statsUserDownlink,
+        statsUserOnline: hasCapNetAdminResult,
+    };
+
     const builtPolicy: IPolicyConfig = {
-        levels: {
-            '0': {
-                ...policyConfig?.levels?.['0'],
-                statsUserUplink: XRAY_DEFAULT_POLICY_MODEL.policy.levels['0'].statsUserUplink,
-                statsUserDownlink: XRAY_DEFAULT_POLICY_MODEL.policy.levels['0'].statsUserDownlink,
-                statsUserOnline: hasCapNetAdminResult,
-            },
-        },
+        levels: builtLevels,
         system: XRAY_DEFAULT_POLICY_MODEL.policy.system,
     };
 

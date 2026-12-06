@@ -52,7 +52,11 @@ export class HandlerService implements OnModuleInit {
         }
     }
 
-    public async addUser(data: AddUserRequestDto): Promise<TResult<AddUserResponseModel>> {
+    public addUser(data: AddUserRequestDto): Promise<TResult<AddUserResponseModel>> {
+        return this.internalService.withUsersLock(() => this.addUserUnlocked(data));
+    }
+
+    private async addUserUnlocked(data: AddUserRequestDto): Promise<TResult<AddUserResponseModel>> {
         try {
             const { data: requestData, hashData } = data;
             const response: Array<ISdkResponse<AddUserResponseModelFromSdk>> = [];
@@ -209,7 +213,13 @@ export class HandlerService implements OnModuleInit {
         }
     }
 
-    public async removeUser(data: RemoveUserRequestDto): Promise<TResult<RemoveUserResponseModel>> {
+    public removeUser(data: RemoveUserRequestDto): Promise<TResult<RemoveUserResponseModel>> {
+        return this.internalService.withUsersLock(() => this.removeUserUnlocked(data));
+    }
+
+    private async removeUserUnlocked(
+        data: RemoveUserRequestDto,
+    ): Promise<TResult<RemoveUserResponseModel>> {
         try {
             const { username, hashData } = data;
             const response: Array<ISdkResponse<RemoveUserResponseModelFromSdk>> = [];
@@ -254,7 +264,13 @@ export class HandlerService implements OnModuleInit {
         }
     }
 
-    public async addUsers(data: AddUsersRequestDto): Promise<TResult<AddUserResponseModel>> {
+    public addUsers(data: AddUsersRequestDto): Promise<TResult<AddUserResponseModel>> {
+        return this.internalService.withUsersLock(() => this.addUsersUnlocked(data));
+    }
+
+    private async addUsersUnlocked(
+        data: AddUsersRequestDto,
+    ): Promise<TResult<AddUserResponseModel>> {
         const tm = performance.now();
         try {
             const { affectedInboundTags, users } = data;
@@ -392,7 +408,11 @@ export class HandlerService implements OnModuleInit {
         }
     }
 
-    public async removeUsers(
+    public removeUsers(data: RemoveUsersRequestDto): Promise<TResult<RemoveUserResponseModel>> {
+        return this.internalService.withUsersLock(() => this.removeUsersUnlocked(data));
+    }
+
+    private async removeUsersUnlocked(
         data: RemoveUsersRequestDto,
     ): Promise<TResult<RemoveUserResponseModel>> {
         const tm = performance.now();

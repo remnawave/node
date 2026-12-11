@@ -1,24 +1,96 @@
-import { getSemaphore } from '@henrygd/semaphore';
 import ems from 'enhanced-ms';
-import pMap from 'p-map';
 
 import { Injectable, Logger } from '@nestjs/common';
 
 import { HashedSet } from '@remnawave/hashed-set';
 
 import { StartXrayCommand } from '@libs/contracts/commands';
+import { AddUserCommand, CipherType } from '@libs/contracts/commands/handler';
+
+export const XRAY_USERS_LOCK = 'xray:users';
+
+const CIPHERS = new Map([
+    ['aes-128-gcm', CipherType.AES_128_GCM],
+    ['aes-256-gcm', CipherType.AES_256_GCM],
+    ['chacha20-ietf-poly1305', CipherType.CHACHA20_POLY1305],
+    ['xchacha20-ietf-poly1305', CipherType.XCHACHA20_POLY1305],
+]);
+
+type Target = AddUserCommand.Request['data'][number];
+
+function managedInbounds(config: Record<string, unknown>) {
+    if (!Array.isArray(config.inbounds)) return [];
+    return config.inbounds.filter(
+        ({ tag, protocol }) =>
+            tag && ['vless', 'trojan', 'shadowsocks', 'hysteria', 'masque'].includes(protocol),
+    );
+}
+
+// Keep references to the original clients. Dynamic updates use the same id for panel hashes.
+interface Client {
+    id: string;
+    uuid?: string;
+    flow?: string;
+    password?: string;
+    auth?: string;
+    pass?: string;
+    method?: string;
+    cipherType?: CipherType;
+}
+
+class InboundUsers {
+    // null means a mutation may have reached Xray but was not acknowledged.
+    public readonly users = new Map<string, Client | null>();
+    private readonly uuids = new HashedSet();
+
+    constructor(
+        public readonly type: Target['type'] | null,
+        public readonly cipherType: CipherType,
+        private readonly flow: string,
+    ) {}
+
+    public matches(client: Client, target: Target, uuid: string): boolean {
+        if (client.id !== uuid) return false;
+        if (target.type === 'vless') {
+            // Only startup clients inherit the inbound flow. gRPC sets it explicitly.
+            const flow = client.uuid !== undefined ? client.flow : client.flow || this.flow;
+            return (client.uuid ?? client.id) === target.uuid && flow === target.flow;
+        }
+        if (target.type === 'shadowsocks') {
+            const cipher = client.method ? CIPHERS.get(client.method) : client.cipherType;
+            if ((cipher ?? this.cipherType) !== target.cipherType) return false;
+        }
+        return (client.password ?? client.auth ?? client.pass) === target.password;
+    }
+
+    public set(username: string, client: Client | null | undefined): void {
+        const previous = this.users.get(username);
+        if (previous) this.uuids.delete(previous.id);
+        if (client) this.uuids.add(client.id);
+        if (client === undefined) this.users.delete(username);
+        else this.users.set(username, client);
+    }
+
+    public get membership(): HashedSet | undefined {
+        // The panel hashes distinct UUIDs, even if two usernames share one.
+        if (this.users.size !== this.uuids.size) {
+            this.uuids.clear();
+            for (const client of this.users.values()) {
+                if (!client) return undefined;
+                this.uuids.add(client.id);
+            }
+        }
+        return this.uuids;
+    }
+}
 
 @Injectable()
 export class InternalService {
     private readonly logger = new Logger(InternalService.name);
-    private readonly mutex = getSemaphore();
 
     private xrayConfig: null | Record<string, unknown> = null;
     private emptyConfigHash: null | string = null;
-    private inboundsHashMap: Map<string, HashedSet> = new Map();
-    private xtlsConfigInbounds: Set<string> = new Set();
-
-    constructor() {}
+    public readonly inbounds = new Map<string, InboundUsers>();
 
     public async getXrayConfig(): Promise<Record<string, unknown>> {
         if (!this.xrayConfig) {
@@ -28,14 +100,10 @@ export class InternalService {
         return this.xrayConfig;
     }
 
-    public setXrayConfig(config: Record<string, unknown>): void {
-        this.xrayConfig = config;
-    }
-
-    public async extractUsersFromConfig(
+    public extractUsersFromConfig(
         hashes: StartXrayCommand.Request['internals']['hashes'],
         newConfig: Record<string, unknown>,
-    ): Promise<void> {
+    ): void {
         this.cleanup();
 
         this.emptyConfigHash = hashes.emptyConfig;
@@ -47,45 +115,30 @@ export class InternalService {
         this.logger.log(`▸ Empty Config Hash: ${this.emptyConfigHash}`);
 
         const start = performance.now();
-        if (newConfig.inbounds && Array.isArray(newConfig.inbounds)) {
-            const validTags = new Set(hashes.inbounds.map((item) => item.tag));
-            const remoteHashByTag = new Map(hashes.inbounds.map((i) => [i.tag, i.hash]));
-
-            await pMap(
-                newConfig.inbounds,
-                async (inbound) => {
-                    const inboundTag: string = inbound.tag;
-
-                    if (!inboundTag || !validTags.has(inboundTag)) {
-                        return;
-                    }
-
-                    const usersSet = new HashedSet();
-
-                    if (
-                        inbound.settings &&
-                        inbound.settings.clients &&
-                        Array.isArray(inbound.settings.clients)
-                    ) {
-                        for (const client of inbound.settings.clients) {
-                            if (client.id) {
-                                usersSet.add(client.id);
-                            }
-                        }
-                    }
-
-                    this.inboundsHashMap.set(inboundTag, usersSet);
-                },
-                { concurrency: 20 },
-            );
-
-            for (const [inboundTag, usersSet] of this.inboundsHashMap) {
-                this.xtlsConfigInbounds.add(inboundTag);
-
-                this.logger.log(
-                    `▸ ${inboundTag} · ${String(usersSet.size)} users · ${usersSet.hash64String} (${remoteHashByTag.get(inboundTag) ?? 'N/A'})`,
-                );
+        const remoteHashByTag = new Map(hashes.inbounds.map((i) => [i.tag, i.hash]));
+        for (const { tag, protocol, settings } of managedInbounds(newConfig)) {
+            const clients = settings?.clients ?? settings?.users ?? [];
+            const method = settings?.method || 'chacha20-ietf-poly1305';
+            let type = protocol;
+            if (protocol === 'shadowsocks' && method.startsWith('2022-blake3-')) {
+                // With no initial users Xray creates a single-user handler without UserManager.
+                type = clients.length ? 'shadowsocks22' : null;
             }
+
+            const inbound = new InboundUsers(
+                type,
+                CIPHERS.get(method) ?? CipherType.UNKNOWN,
+                settings?.flow ?? '',
+            );
+            if (Array.isArray(clients)) {
+                for (const client of clients) {
+                    if (client.email) inbound.set(client.email, client.id ? client : null);
+                }
+            }
+            this.inbounds.set(tag, inbound);
+            this.logger.log(
+                `▸ ${tag} · ${inbound.users.size} users · ${inbound.membership?.hash64String} (${remoteHashByTag.get(tag) ?? 'N/A'})`,
+            );
         }
 
         const result = ems(performance.now() - start, {
@@ -98,6 +151,7 @@ export class InternalService {
 
     public isNeedRestartCore(
         incomingHashes: StartXrayCommand.Request['internals']['hashes'],
+        config: Record<string, unknown>,
     ): boolean {
         const start = performance.now();
         try {
@@ -110,30 +164,34 @@ export class InternalService {
                 return true;
             }
 
-            if (incomingHashes.inbounds.length !== this.inboundsHashMap.size) {
-                this.logger.warn('Number of Xray Core inbounds has changed');
+            // The base hash covers the whole profile. Empty active tags have no user hash.
+            const active = managedInbounds(config);
+            if (
+                active.length !== this.inbounds.size ||
+                active.some(({ tag }) => !this.inbounds.has(tag))
+            ) {
+                this.logger.warn('Active Xray Core inbounds have changed');
                 return true;
             }
 
-            for (const [inboundTag, usersSet] of this.inboundsHashMap) {
-                const incomingInbound = incomingHashes.inbounds.find(
-                    (item) => item.tag === inboundTag,
-                );
-
-                if (!incomingInbound) {
+            const incoming = new Map(incomingHashes.inbounds.map((item) => [item.tag, item]));
+            for (const [inboundTag, inbound] of this.inbounds) {
+                const remote = incoming.get(inboundTag);
+                if (!remote && !inbound.users.size) continue;
+                const users = inbound.membership;
+                if (
+                    !remote ||
+                    users?.hash64String !== remote.hash ||
+                    users.size !== remote.usersCount
+                ) {
                     this.logger.warn(
-                        `Inbound ${inboundTag} no longer exists in Xray Core configuration`,
+                        `User configuration changed for inbound ${inboundTag} (${users?.hash64String ?? 'unconfirmed'} → ${remote?.hash})`,
                     );
                     return true;
                 }
-
-                if (usersSet.hash64String !== incomingInbound.hash) {
-                    this.logger.warn(
-                        `User configuration changed for inbound ${inboundTag} (${usersSet.hash64String} → ${incomingInbound.hash})`,
-                    );
-                    return true;
-                }
+                incoming.delete(inboundTag);
             }
+            if (incoming.size) return true;
 
             this.logger.log('Xray Core configuration is up-to-date - no restart required');
 
@@ -150,68 +208,10 @@ export class InternalService {
         }
     }
 
-    public async addUserToInbound(inboundTag: string, user: string): Promise<void> {
-        await this.mutex.acquire();
-
-        try {
-            const usersSet = this.inboundsHashMap.get(inboundTag);
-
-            if (!usersSet) {
-                this.logger.warn(
-                    `Inbound ${inboundTag} not found in inboundsHashMap, creating new one`,
-                );
-
-                this.inboundsHashMap.set(inboundTag, new HashedSet([user]));
-
-                return;
-            }
-
-            usersSet.add(user);
-        } catch (error) {
-            this.logger.error(`Failed to add user to inbound ${inboundTag}: ${error}`);
-        } finally {
-            this.mutex.release();
-        }
-    }
-
-    public async removeUserFromInbound(inboundTag: string, user: string): Promise<void> {
-        await this.mutex.acquire();
-
-        try {
-            const usersSet = this.inboundsHashMap.get(inboundTag);
-
-            if (!usersSet) {
-                return;
-            }
-
-            usersSet.delete(user);
-
-            if (usersSet.size === 0) {
-                this.xtlsConfigInbounds.delete(inboundTag);
-                this.inboundsHashMap.delete(inboundTag);
-
-                this.logger.warn(`Inbound ${inboundTag} has no users, clearing inboundsHashMap.`);
-            }
-        } catch (error) {
-            this.logger.error(`Failed to remove user from inbound ${inboundTag}: ${error}`);
-        } finally {
-            this.mutex.release();
-        }
-    }
-
-    public getXtlsConfigInbounds(): Set<string> {
-        return this.xtlsConfigInbounds;
-    }
-
-    public addXtlsConfigInbound(inboundTag: string): void {
-        this.xtlsConfigInbounds.add(inboundTag);
-    }
-
     public cleanup(): void {
         this.logger.log('Cleaning up internal service.');
 
-        this.inboundsHashMap.clear();
-        this.xtlsConfigInbounds.clear();
+        this.inbounds.clear();
         this.xrayConfig = null;
         this.emptyConfigHash = null;
     }

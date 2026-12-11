@@ -1,6 +1,7 @@
 import ems from 'enhanced-ms';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { locks } from 'node:worker_threads';
 import pRetry, { AbortError } from 'p-retry';
 
 import { Injectable, Logger, OnApplicationBootstrap } from '@nestjs/common';
@@ -15,6 +16,7 @@ import { generateApiConfig } from '@common/utils/generate-api-config';
 import { getSystemInfo, getSystemStats } from '@common/utils/get-system-stats';
 import { StartXrayCommand } from '@libs/contracts/commands';
 import { KNOWN_ERRORS } from '@libs/contracts/constants';
+import { TNodeSystem } from '@libs/contracts/models';
 
 import { IntegrationsService } from '@integration-modules/integrations.service';
 
@@ -22,7 +24,7 @@ import { ResetPluginsCommand } from '../_plugin/commands/reset-plugins/reset-plu
 import { RunPostStartCommand } from '../_plugin/commands/run-post-start/run-post-start.command';
 import { RunPreStartCommand } from '../_plugin/commands/run-pre-start/run-pre-start.command';
 import { GetTorrentBlockerStateQuery } from '../_plugin/queries/get-torrent-blocker-state';
-import { InternalService } from '../internal/internal.service';
+import { InternalService, XRAY_USERS_LOCK } from '../internal/internal.service';
 import { GetInterfaceStatsQuery } from '../network-stats/queries/get-interface-stats/get-interface-stats.query';
 import { CoreLoaderService } from './core-loader.service';
 import { GeodataService } from './geodata.service';
@@ -127,7 +129,24 @@ export class XrayService implements OnApplicationBootstrap {
         }
 
         this.isXrayStartedProccesing = true;
+        try {
+            return await locks.request(XRAY_USERS_LOCK, () => this.startCore(body, system));
+        } finally {
+            this.logger.log(
+                `Attempt to start XTLS took: ${ems(performance.now() - tm, {
+                    extends: 'short',
+                    includeMs: true,
+                })} (IP: ${ip})`,
+            );
 
+            this.isXrayStartedProccesing = false;
+        }
+    }
+
+    private async startCore(
+        body: StartXrayCommand.Request,
+        system: TNodeSystem,
+    ): Promise<TResult<StartXrayResponseModel>> {
         try {
             const integrations = await this.integrations.sync(
                 body.internals.integrations,
@@ -155,7 +174,10 @@ export class XrayService implements OnApplicationBootstrap {
                 let shouldRestart = false;
 
                 if (isOk) {
-                    shouldRestart = this.internalService.isNeedRestartCore(body.internals.hashes);
+                    shouldRestart = this.internalService.isNeedRestartCore(
+                        body.internals.hashes,
+                        body.xrayConfig,
+                    );
                 } else {
                     this.isXrayOnline = false;
                     shouldRestart = true;
@@ -190,12 +212,10 @@ export class XrayService implements OnApplicationBootstrap {
                 internal: this.internal,
             });
 
-            await this.internalService.extractUsersFromConfig(body.internals.hashes, fullConfig);
-
             await this.coreLoaderService.prepare(fullConfig.geodata);
             await this.geodataService.prepare(fullConfig.geodata);
 
-            const xrayProcess = await this.restartXrayProcess();
+            const xrayProcess = await this.restartXrayProcess(fullConfig, body.internals.hashes);
 
             if (xrayProcess.error) {
                 this.logger.error(`Failed to (re)start Xray process via s6: ${xrayProcess.error}`);
@@ -276,14 +296,7 @@ export class XrayService implements OnApplicationBootstrap {
                 ),
             );
         } finally {
-            this.logger.log(
-                `Attempt to start XTLS took: ${ems(performance.now() - tm, {
-                    extends: 'short',
-                    includeMs: true,
-                })} (IP: ${ip})`,
-            );
-
-            this.isXrayStartedProccesing = false;
+            if (!this.isXrayOnline) this.internalService.cleanup();
         }
     }
 
@@ -292,6 +305,15 @@ export class XrayService implements OnApplicationBootstrap {
         withOnlineCheck?: boolean;
     }): Promise<TResult<StopXrayResponseModel>> {
         const { withPluginCleanup = false, withOnlineCheck = false } = args;
+        return locks.request(XRAY_USERS_LOCK, () =>
+            this.stopCore(withPluginCleanup, withOnlineCheck),
+        );
+    }
+
+    private async stopCore(
+        withPluginCleanup: boolean,
+        withOnlineCheck: boolean,
+    ): Promise<TResult<StopXrayResponseModel>> {
         try {
             if (withPluginCleanup) {
                 await this.commandBus.execute(new ResetPluginsCommand());
@@ -301,11 +323,10 @@ export class XrayService implements OnApplicationBootstrap {
                 return ok(new StopXrayResponseModel(true));
             }
 
-            await this.killAllXrayProcesses();
-            await this.integrations.stop();
-
+            await this.xrayProcess.stop();
             this.isXrayOnline = false;
             this.internalService.cleanup();
+            await this.integrations.stop();
 
             return ok(new StopXrayResponseModel(true));
         } catch (error) {
@@ -420,11 +441,16 @@ export class XrayService implements OnApplicationBootstrap {
         }
     }
 
-    private async restartXrayProcess(): Promise<{
+    private async restartXrayProcess(
+        config: Record<string, unknown>,
+        hashes: StartXrayCommand.Request['internals']['hashes'],
+    ): Promise<{
         error: string | null;
     }> {
         try {
             await this.xrayProcess.stop();
+            this.isXrayOnline = false;
+            this.internalService.extractUsersFromConfig(hashes, config);
 
             await this.commandBus.execute(new RunPreStartCommand());
 
